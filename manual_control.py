@@ -27,11 +27,11 @@ the watchdog, so a button press never waits on Bluetooth.
 
 The loop also enforces four safety stops, all of which drop the speed to 0
 (and so brake the drive):
-    - front sensor down: missing, or no valid reading for
+    - back sensor down: missing, or no valid reading for
       car_control.SENSOR_DOWN_S -- and while it's down the speed stays at 0,
       forward and reverse (steering still works)
     - dead-man: nothing heard from the controlling page for DEADMAN_S seconds
-    - front sensor: an obstacle within stop_distance() while going forward --
+    - back sensor: an obstacle within stop_distance() while going forward --
       further away the faster the car is going (reverse still works, so the
       car can back away)
     - stall: drive power on but the drive motor not turning (see
@@ -232,7 +232,7 @@ class ManualDriver:
 
     def set_speed(self, level):
         """Jump straight to a speed level (clamped to the range). Held at 0
-        while the front sensor is down."""
+        while the back sensor is down."""
         if not car_control.sensor_ok():
             level = 0
         self.speed = max(-SPEED_LEVELS, min(SPEED_LEVELS, level))
@@ -272,7 +272,7 @@ class ManualDriver:
                 if now - rate_since >= RATE_LOG_S:
                     new = car_control.sensor_stats["readings"]
                     print(f"  manual loop: {ticks / (now - rate_since):.1f} Hz "
-                          f"(longest tick {longest * 1000:.0f} ms); front sensor: "
+                          f"(longest tick {longest * 1000:.0f} ms); back sensor: "
                           f"{(new - readings) / (now - rate_since):.1f} readings/s")
                     rate_since, ticks, longest, readings = now, 0, 0.0, new
 
@@ -359,7 +359,7 @@ class ManualDriver:
 
     def _safety_stops(self):
         if self.speed != 0 and not car_control.sensor_ok():
-            self._safety_stop(f"front sensor down ({car_control.sensor_down_reason()})")
+            self._safety_stop(f"back sensor down ({car_control.sensor_down_reason()})")
         if self.speed != 0 and time.time() - self.last_heard > DEADMAN_S:
             self._safety_stop(f"no word from the page for {DEADMAN_S:.0f} s")
         if self.speed > 0:
@@ -367,7 +367,7 @@ class ManualDriver:
             vel = car_control.drive_vel()
             limit = stop_distance(vel)
             if d is not None and d <= limit:
-                self._safety_stop(f"front sensor {d} mm (limit {limit} mm "
+                self._safety_stop(f"back sensor {d} mm (limit {limit} mm "
                                   f"at vel {vel})")
         pwm, vel = speed_pwm(self.speed), car_control.drive_vel()
         if self._stall.update(pwm, vel):

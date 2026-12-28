@@ -754,24 +754,24 @@ def _open_sensor():
 
 
 def init_sensor():
-    """Bring up the VL53L0X front sensor if the libraries and hardware are
+    """Bring up the VL53L0X back sensor if the libraries and hardware are
     present. Sets the module-level `distance_sensor`. Returns True on success."""
     global distance_sensor
     if not SENSOR_LIBS_OK:
-        print("Front sensor: libraries not available -> velocity-stall detection only.")
+        print("Back sensor: libraries not available -> velocity-stall detection only.")
         return False
     try:
         distance_sensor = _open_sensor()
-        print("Front sensor: VL53L0X ready, ranging continuously.")
+        print("Back sensor: VL53L0X ready, ranging continuously.")
         return True
     except Exception as e:
-        print(f"Front sensor: not detected ({e}) -> velocity-stall detection only.")
+        print(f"Back sensor: not detected ({e}) -> velocity-stall detection only.")
         distance_sensor = None
         return False
 
 
 def reinit_sensor():
-    """Set the front sensor up again after it went quiet (e.g. a supply blip
+    """Set the back sensor up again after it went quiet (e.g. a supply blip
     reset it, which stops continuous ranging). Blocking: run it in a worker
     thread with sensor_reinit["busy"] set, so read_distance() keeps off the
     bus. Returns None on success, else the error. Doesn't print."""
@@ -786,7 +786,7 @@ def reinit_sensor():
 
 
 def sensor_ok():
-    """Whether the front sensor is working: present, not being set up again,
+    """Whether the back sensor is working: present, not being set up again,
     and with a valid reading in the last SENSOR_DOWN_S. Driving needs it."""
     return (distance_sensor is not None and not sensor_reinit["busy"]
             and time.time() - last_distance["valid_t"] <= SENSOR_DOWN_S)

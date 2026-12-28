@@ -4,22 +4,39 @@
 
 This self-driving Mercedes handles obstacle avoidance and collision detection.
 The car is powered by A **BuWizz 3.0 Pro**, which is a brick that powers and controls
-the car's drive and steering motors using Bluetooth. I have mounted a **Raspberry Pi**
-connected to a **distance sensor** on the front of the car, with its primary goal of
-detecting obstacles. Built on a LEGO platform, this Mercedes has several custom aftermarket mods
-to accommodate the motors and their connections to the steering and drivetrain.
+the car's drive and steering motors using Bluetooth. A **Raspberry Pi** rides on the
+car and reads its two distance sensors. Built on a LEGO platform, this Mercedes has
+several custom aftermarket mods to accommodate the motors and their connections to
+the steering and drivetrain.
+
+The car now has **two** distance sensors, one at each end:
+
+| | Sensor | What it does |
+|---|---|---|
+| **Front** | **8x8 matrix ToF** (DFRobot SEN0628: VL53L7CX + RP2040), over USB | 64 distances at once in a 60° cone, so the car sees the *shape* of what is ahead, not just how far |
+| **Back** | **VL53L0X**, over I²C | One distance behind the car, for reversing and collision detection |
+
+The VL53L0X used to be the *front* sensor, and it is the one all the early parts of
+this project were built around. When the 8x8 matrix arrived it took over the front of
+the car, and the VL53L0X moved to the back.
 
 `DriveCar.py` is the program that runs the car. When started, the car calibrates its steering to find
 the center point between mechanical end stops. Then, using that calibration, the car cruises forward in a straight
-line. As the car moves, the front sensor checks the distance to obstacles in the
-front at 20Hz. When there is an obstacle within a specified range, the car backs up and then turns in a
-random direction, which allows it to avoid the obstacle. Since I have only mounted one sensor,
-there is still a possibility of the car crashing, so the same logic is applied when the
+line. As the car moves, the VL53L0X is read at 20Hz. When there is an obstacle within a specified range, the car backs up and then turns in a
+random direction, which allows it to avoid the obstacle. The same logic is applied when the
 drive motor stalls, indicating a collision.
+
+**The autonomous driving still runs on the VL53L0X alone, and that sensor now faces
+backwards.** Moving it to the back was a hardware change; the avoidance logic has not
+been rewired yet, so `DriveCar.py` still treats it as if it were looking ahead. For now
+the 8x8 matrix is read, shown on the web page and written to both logs, but nothing
+drives off it. Making the front matrix drive the forward avoidance, and the rear
+VL53L0X guard reversing, is the next job.
 
 ```
 Raspberry Pi Zero 2 W (on the car)
-   ├── I²C ───────────► VL53L0X distance sensor (front)
+   ├── USB ───────────► 8x8 matrix ToF sensor (front, SEN0628)
+   ├── I²C ───────────► VL53L0X distance sensor (back)
    └── Bluetooth LE ──► BuWizz 3.0 Pro ──► XL drive motor + L steering motor
 ```
 
@@ -35,9 +52,12 @@ Click [here](https://youtu.be/4X625ZH-nY0) to see a video.
 | `DriveServer.py` | Web server: starts the same obstacle-avoidance run over HTTP (`POST /run`, `POST /recenter`), and drives the car by hand from the web page |
 | `car_control.py` | Shared library used by `DriveCar.py` and `DriveServer.py` |
 | `manual_control.py` | Remote-control driving for `DriveServer.py`: speed and steering levels, safety stops |
-| `telemetry.py` | Writes `telemetry.log`: every control-pad command (CONTROL) and what the car actually did (STATUS: speed, steering, front distance) |
-| `web/index.html` | Web page served by `DriveServer.py` at `/`: remote-control buttons, live telemetry, and the server log or telemetry log |
-| `sensor-test.py` | Continuously getting VL52L0X distance sensor readings |
+| `telemetry.py` | Writes `telemetry.log`: every control-pad command (CONTROL) and what the car actually did (STATUS: speed, steering, both sensors) |
+| `recorder.py` | Writes `data/*.csv`: one row per tick of a hand-driven session, for training |
+| `matrix_sensor.py` | Reads the front 8x8 matrix sensor (DFRobot SEN0628) over USB, for the page, the telemetry log and the recordings |
+| `web/index.html` | Web page served by `DriveServer.py` at `/`: remote-control buttons, live telemetry, the front 8x8 distance matrix, and the server log or telemetry log |
+| `sensor-test.py` | Continuously getting VL53L0X (back sensor) distance readings |
+| `matrix-sensor-test.py` | The same for the front 8x8 matrix: prints the live grid, to check the sensor and its USB connection |
 | `steer_cal.json` | Steering calibration |
 | `requirements.txt` | Python packages to install into the venv |
 | `restart.sh` | Starts (or restarts) `DriveServer.py` in the background on the Pi; also run at boot |
@@ -99,8 +119,8 @@ I have added three main things to this LEGO Technic car:
 - **Drive motor** — A LEGO **XL PoweredUp motor** that controls the movement of the car
 - **Steering motor** — A LEGO **L PoweredUp motor** that controls the sterring
 - **Electronics platform** — Mounting points for the **BuWizz brick**, the
-  **Raspberry Pi**, and a **forward-facing distance sensor** at the front of the
-  car using a laser to detect objects
+  **Raspberry Pi**, and a laser distance sensor at **each end** of the car: the
+  8x8 matrix facing forwards and the VL53L0X facing back
   
 One important thing about the steering motors is that it does **not** connect 1:1 to the
 wheel. The motor has to turn approximately 6 degrees for every degree the wheels move,
@@ -179,12 +199,15 @@ recalibration.
 
 ---
 
-## Distance sensor
+## Back sensor: the VL53L0X
 
 <img width="403" height="227" alt="DistanceSensor" src="https://github.com/user-attachments/assets/878e1417-0608-4d66-b931-889980dd6d92" />
 
 The **VL53L0X laser distance sensor** is a small chip that measures distance by timing a reflected
 infrared laser pulse. It reads around **5 cm when something is touching it**, and its maximum distance is around **80 cm**.
+It is now mounted on the **back** of the car, where it watches what is behind for
+reversing and collision detection; for most of this project it was the front sensor,
+and the avoidance logic still reads it as though it were (see above).
 
 In `DriveCar.py`, while driving forward, the sensor is read every control tick.
 If it sees an obstacle within **`SENSOR_TRIGGER_MM`** (default **250 mm** ≈ 25 cm),
@@ -193,6 +216,63 @@ the car triggers the *same* reverse-and-turn recovery as a physical hit, but
 
 `sensor-test.py` is a standalone script that prints the live distance, which was useful
 to test if the sensor was working correctly (all the hardware was correctly in place).
+
+---
+
+## Front sensor: the 8x8 matrix
+
+The front of the car carries a **DFRobot SEN0628**: a **VL53L7CX** time-of-flight
+matrix with an **RP2040** doing the ranging on the sensor board itself. Instead of one
+distance it returns **64**, an 8x8 grid across a **60° cone**, from **20 mm to 3.5 m**.
+That is the point of it: a single distance can only say "something is 40 cm away", while
+a grid says *where* in front of the car it is -- low and to the left, dead ahead, or
+spread right across the width.
+
+It connects to the Pi over **USB** rather than I²C, appearing as a USB serial port
+(`/dev/ttyACM0`, or the stable `/dev/serial/by-id/usb-Raspberry_Pi_Pico_*` symlink --
+the RP2040 identifies itself as a Pico). It streams frames on its own at about **15 a
+second**, each as eight lines of text:
+
+```
+y0:8,11,4000,4000,4000,4000,4000,5,
+...
+y7:623,604,598,4000,4000,611,630,642,
+```
+
+Distances are in mm. **4000** means the sensor could not measure that cell -- usually
+nothing within range, sometimes a surface too dark or at too shallow an angle to return
+the pulse. A value below **20 mm** means something is on the lens.
+
+`matrix_sensor.py` reads that stream in a background thread and keeps the newest frame,
+so the server never waits on the serial port. It also re-finds the port by itself, which
+matters because a USB device can be unplugged, or the Pi can finish booting before the
+sensor enumerates. The frame is turned the right way up once, there (`FLIP_X` / `FLIP_Y`),
+so the web page, `telemetry.log` and the session CSVs all agree on which cell is which:
+**row 0 is the top, column 0 is the car's left**.
+
+`matrix-sensor-test.py` prints the live grid in the terminal, the same way
+`sensor-test.py` does for the VL53L0X. Only one program can hold the serial port, so it
+can't run while `DriveServer.py` is running.
+
+One gotcha worth writing down: the Pi Zero 2 W has **two** micro-USB sockets, and only
+the middle one (next to the mini-HDMI) carries data -- the one on the corner is `PWR IN`
+and is power only. Both feed the same 5 V rail, so a sensor plugged into the wrong one
+lights up and looks perfectly alive while being completely invisible to the Pi. A
+charge-only cable does the same thing. The giveaway is **silence** in `dmesg`: a cable or
+power fault normally logs a *failed* enumeration, so nothing at all means the data lines
+aren't reaching the SoC.
+
+---
+
+## What gets logged
+
+Both sensors go into both logs, so a run can be read back afterwards:
+
+| Where | What |
+|---|---|
+| `telemetry.log` | Human-readable events. `BACK` is the VL53L0X's single distance (5 a second while moving). `FRONT` is the matrix: the nearest cell and where it is, then all 64 values, a row at a time split by `\|` (twice a second while moving, every 5 s while parked) |
+| `data/*.csv` | Machine-readable, one row per tick of the driver loop (20 a second) while driving by hand. `back_mm` and `front_nearest_mm` summarise the two sensors, and `front_r0c0` ... `front_r7c7` hold all 64 cells, so each row is the whole picture the car had on that tick |
+| `server.log` | The server's console: the sensors coming up and going down, not their readings |
 
 ---
 
@@ -246,9 +326,20 @@ I found pin 1 by probing the powered Raspberry Pi's header with a multimeter unt
 
 ---
 
-## Future: multiple sensors with an I²C multiplexer (TCA9548A)
+## Future: sensors on the sides
 
-Right now the car drives using **one** forward-facing sensor. In the future, I want to mount multiple sensors in different directions (front, back, side, etc.) For this to be possible, I need multiple VL53L0X sensors. I tried the XSHUT method to constantly turn each sensor on and off and cycle between them to get readings from all sensors. Since this didn't work, next time I would like to try and use an I²C multiplexer, so multiple sensors can be read together.
+The front and back are now covered, by the 8x8 matrix and the VL53L0X. What is still
+missing is the **sides**, which is what makes a turn into a gap risky.
+
+My first attempt at running several VL53L0X sensors on one I²C bus used **XSHUT** to
+switch each sensor on and off in turn, so only one answered to the shared default
+address at a time. That never worked -- either bad soldering or a bad part. The usual
+fix is an **I²C multiplexer** (TCA9548A), which gives each sensor its own branch of the
+bus so they can be read without any of that juggling.
+
+The 8x8 matrix offers a second route: it has **four switchable I²C addresses**, so up
+to four of them can share one bus with no multiplexer at all. More expensive per
+sensor, but each one covers a 60° cone instead of a single point.
 
 ## Future: camera that detects my dog
 
@@ -262,7 +353,9 @@ Raspberry Pi because of limited memory.
 ## References
 
 - **Raspberry Pi Zero 2 W** — https://www.amazon.com/dp/B0DRRDJKDV?ref_=ppx_hzod_title_dt_b_fed_asin_title_1_1
-- **VL53L0X distance sensor** — https://www.amazon.com/dp/B0DP6893DS?ref_=ppx_hzod_title_dt_b_fed_asin_title_0_0&th=1
+- **VL53L0X distance sensor** (back) — https://www.amazon.com/dp/B0DP6893DS?ref_=ppx_hzod_title_dt_b_fed_asin_title_0_0&th=1
+- **8x8 matrix ToF sensor** (front) — DFRobot SEN0628, VL53L7CX + RP2040:
+  <https://www.dfrobot.com/product-2999.html>
 - **LEGO model** — Otrans' *Mercedes-Benz G500 Professional Line — RC mod for Powered Up
   motors + LED light* (MOC-203945), published on Rebrickable:
   <https://rebrickable.com/mocs/MOC-203945/otrans/42177-mercedes-benz-g500-professional-line-rc-mod-for-powered-up-motors-led-light/#parts>

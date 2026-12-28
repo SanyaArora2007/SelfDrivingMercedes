@@ -11,11 +11,17 @@ is one (observation, action) sample.
 A session longer than MAX_SESSION_S carries on in a new file, whose first row
 has the event CONTINUED (and the previous file's name as its note).
 
+Both of the car's distance sensors are in every row: the single back distance,
+and all 64 cells of the front 8x8 matrix (matrix_sensor.py), so a row holds the
+whole picture the car had on that tick.
+
 Columns (units are in the names; a blank cell means "not known"):
     timestamp         local time, to the millisecond: 2026-12-19 10:30:05.123
     t_s               seconds since the session started
-    sensor_mm         front distance, raw (8190 or more = nothing in range)
-    sensor_new        1 if the sensor took a new reading since the last row
+    back_mm           back distance, raw (8190 or more = nothing in range)
+    back_new          1 if the back sensor took a new reading since the last row
+    front_nearest_mm  nearest measured cell of the front matrix
+    front_new         1 if a new matrix frame arrived since the last row
     vel               drive motor velocity, the brick's raw units (signed)
     speed_ms          estimated ground speed (m/s, signed; manual_control.speed_ms)
     drive_a           drive motor current (A)
@@ -34,7 +40,7 @@ Columns (units are in the names; a blank cell means "not known"):
     drive_pwm         drive PWM sent this tick (signed)
     steer_target_deg  steering target sent this tick, from straight ahead
     brake             1 if the drive was braked this tick (speed level 0)
-    stop_mm           front-sensor stop distance at the measured speed
+    stop_mm           back-sensor stop distance at the measured speed
     event             what happened since the last row: ENGAGE, a pad button
                       (FASTER_LEFT, GEAR_R, STOP, ...), SAFETY_STOP, STALL, RECENTER,
                       TRIM, SENSOR_DOWN, SENSOR_OK, IDLE_RELEASE (the last
@@ -46,6 +52,15 @@ Columns (units are in the names; a blank cell means "not known"):
                       FASTER
                       steps the driver takes by itself when the gear is
                       changed on the move
+    front_r0c0 .. front_r7c7
+                      the front matrix, one column per cell, in mm: r0 is the
+                      top row and c0 the car's left, as matrix_sensor.py turns
+                      the frame the right way up. A cell the sensor couldn't
+                      measure is matrix_sensor.INVALID_MM (4000), left as sent
+                      rather than blanked, so "nothing in range" stays
+                      distinguishable from "no frame at all" (which blanks the
+                      whole block). They come last so the columns above stay
+                      where they were and easy to read.
 
 The human-readable event log (telemetry.log) is written as before; this is
 the machine-readable side.
@@ -59,16 +74,22 @@ from collections import deque
 
 import car_control
 import manual_control
+import matrix_sensor
 from car_control import DRIVE_PORT, STEER_PORT
 
 DATA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")
 FILE_RE = re.compile(r"^drive_\d{4}-\d\d-\d\d_\d\d-\d\d-\d\d(_\d+)?\.csv$")
 
-COLUMNS = ("timestamp", "t_s", "sensor_mm", "sensor_new", "vel", "speed_ms",
+# One column per matrix cell, named by row and column: front_r0c0 .. front_r7c7.
+MATRIX_COLUMNS = tuple(f"front_r{y}c{x}" for y in range(matrix_sensor.SIZE)
+                       for x in range(matrix_sensor.SIZE))
+
+COLUMNS = ("timestamp", "t_s", "back_mm", "back_new", "front_nearest_mm",
+           "front_new", "vel", "speed_ms",
            "drive_a", "steer_deg", "steer_frac", "vbat", "battery_level",
            "accel_x_g", "accel_y_g", "accel_z_g", "status_age_ms",
            "speed_level", "steer_level", "gear", "drive_pwm", "steer_target_deg",
-           "brake", "stop_mm", "event", "note")
+           "brake", "stop_mm", "event", "note") + MATRIX_COLUMNS
 
 MAX_SESSION_S = 30 * 60 # start a new file after this long
 LIVE_EVERY = 5          # publish every 5th row to the page (4 a second) ...
@@ -104,6 +125,7 @@ class Recorder:
         self.started = 0.0          # monotonic
         self.events, self.notes = [], []
         self.last_readings = 0
+        self.last_frames = 0        # matrix frames read as of the last row
         self.tick_times = deque()
 
     @property
@@ -128,6 +150,7 @@ class Recorder:
         self.started = time.monotonic()
         self.events, self.notes = [first_event], [note] if note else []
         self.last_readings = car_control.sensor_stats["readings"]
+        self.last_frames = matrix_sensor.frames_read()
         self.tick_times.clear()
         print(f"Recording to data/{name}")
         self._publish({"type": "start", "file": name})
@@ -154,6 +177,9 @@ class Recorder:
         center = cal["center"]
         mm = car_control.read_distance()
         readings = car_control.sensor_stats["readings"]
+        frame = matrix_sensor.latest_frame()
+        frames = matrix_sensor.frames_read()
+        nearest_mm = matrix_sensor.nearest(frame)[0] if frame else None
         vel = _port("vel", DRIVE_PORT)
         pos = _port("pos", STEER_PORT)
         frac = None
@@ -167,8 +193,12 @@ class Recorder:
         values = {
             "timestamp": stamp,
             "t_s": round(now - self.started, 3),
-            "sensor_mm": mm,
-            "sensor_new": int(readings != self.last_readings),
+            "back_mm": mm,
+            "back_new": int(readings != self.last_readings),
+            # Only a frame that is actually here can be a new one: without the
+            # sensor the count reads 0, which would otherwise look like a change.
+            "front_nearest_mm": nearest_mm,
+            "front_new": int(frame is not None and frames != self.last_frames),
             "vel": vel,
             "speed_ms": None if vel is None else manual_control.speed_ms(vel),
             "drive_a": car_control.drive_current(),
@@ -188,23 +218,30 @@ class Recorder:
             "event": "|".join(self.events),
             "note": "; ".join(self.notes),
         }
+        # A frame is written cell by cell; with no frame the whole block is
+        # blank, which is not the same as a frame of unmeasured (4000) cells.
+        cells = [mm for row in frame for mm in row] if frame else [""] * len(MATRIX_COLUMNS)
         self.writer.writerow([
             values["timestamp"], f"{values['t_s']:.3f}", _cell(mm),
-            values["sensor_new"], _cell(vel), _cell(values["speed_ms"], 2),
+            values["back_new"], _cell(nearest_mm), values["front_new"],
+            _cell(vel), _cell(values["speed_ms"], 2),
             _cell(values["drive_a"], 2), _cell(values["steer_deg"]),
             _cell(values["steer_frac"], 3), _cell(values["vbat"], 2),
             _cell(values["battery_level"]), _cell(accel[0], 3), _cell(accel[1], 3),
             _cell(accel[2], 3), _cell(values["status_age_ms"]), driver.speed, driver.steer, driver.gear, pwm,
             f"{values['steer_target_deg']:.1f}", values["brake"],
-            values["stop_mm"], values["event"], values["note"]])
+            values["stop_mm"], values["event"], values["note"]] + cells)
         self.rows += 1
         self.last_readings = readings
+        self.last_frames = frames
         self.events, self.notes = [], []
         self.tick_times.append(now)
         while self.tick_times and now - self.tick_times[0] > RATE_WINDOW_S:
             self.tick_times.popleft()
         if values["event"] or self.rows % LIVE_EVERY == 1:
-            self._publish({"type": "row", **values})
+            # The page gets the frame as one nested list rather than 64 keys;
+            # it only shows the nearest cell, and the CSV is the full record.
+            self._publish({"type": "row", **values, "front_frame": frame})
 
     def stop(self):
         """Close the session file, making sure it's on disk. A session that
