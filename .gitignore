@@ -1,6 +1,16 @@
 # Python
 __pycache__/
 *.py[cod]
+venv/
+
+# Logs written on the Pi (server.log by restart.sh, telemetry.log by the server)
+*.log
 
 # Local Claude Code settings
 .claude/
+
+# Vendor documents kept for reference, not redistributed
+BuWizz_*.pdf
+
+# Session handoff notes (local only)
+HANDOFF.md
