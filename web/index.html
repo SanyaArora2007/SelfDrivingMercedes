@@ -166,15 +166,29 @@
                   transition: transform .12s linear, opacity .2s; }
   .dial .needle.target { stroke: var(--muted); stroke-width: 6; opacity: .35; }
   .dial .hub { fill: var(--text); }
-  /* The front sensor, on the Speed panel just above the dial. */
+  /* A sensor readout line at the top of a panel: the back sensor's distance on
+     the Speed panel, the nearest cell on the Front matrix panel. */
   .front { display: flex; align-items: baseline; justify-content: center; flex-wrap: wrap;
            gap: 4px 12px; margin: 0 0 4px; font-size: 13px; color: var(--muted);
            font-variant-numeric: tabular-nums; }
   .front b { color: var(--text); font-size: 18px; }
   .front .ok { color: var(--ok); }
   .front .alert, .front b.alert { color: var(--off); font-weight: 700; }
-  .dial .sub { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums;
-               margin-top: 2px; }
+  .dial .sub, .matrix .sub { font-size: 12px; color: var(--muted);
+               font-variant-numeric: tabular-nums; margin-top: 2px; }
+  /* The front 8x8 matrix sensor: one cell per direction it looks in, coloured
+     by how far away whatever it sees is. */
+  .matrix { padding: 10px 12px; text-align: center; }
+  .matrix h2 { text-align: left; }
+  .grid { display: grid; grid-template-columns: repeat(8, 1fr); gap: 2px;
+          max-width: 300px; margin: 0 auto; }
+  .grid div { aspect-ratio: 1; display: flex; align-items: center; justify-content: center;
+              border-radius: 3px; background: var(--seg); color: var(--muted);
+              font-size: 11px; font-variant-numeric: tabular-nums; }
+  .grid div.lit { color: #fff; font-weight: 600; }
+  .scale { display: flex; align-items: center; gap: 6px; max-width: 300px;
+           margin: 7px auto 0; font-size: 11px; color: var(--muted); }
+  .scale .bar { flex: 1; height: 7px; border-radius: 4px; }
   .tele {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -307,21 +321,29 @@
     </div>
   </section>
 
-  <!-- Dials: the solid needle is what the car is doing, the faint one what
-       the controls ask for (manual control only). -->
+  <!-- Speed dial: the solid needle is what the car is doing, the faint one
+       what the controls ask for (manual control only). Beside it, what the
+       front matrix sensor sees. -->
   <section class="dials">
     <div class="panel dial"><h2>Speed</h2>
       <div class="front" aria-live="polite">
-        <span>Front <b id="t-mm">—</b></span>
+        <span>Back <b id="t-mm">—</b></span>
         <span id="t-trigger">—</span>
         <span id="t-sensor">—</span>
       </div>
       <svg id="speed-dial" viewBox="-14 -14 228 192" role="img" aria-label="Speed"></svg>
       <div class="sub" id="drive-sub">—</div>
     </div>
-    <div class="panel dial"><h2>Steering</h2>
-      <svg id="steer-dial" viewBox="-14 -14 228 146" role="img" aria-label="Steering"></svg>
-      <div class="sub" id="steer-sub">—</div>
+    <div class="panel matrix"><h2>Front matrix</h2>
+      <div class="front" aria-live="polite">
+        <span>Nearest <b id="m-near">—</b></span>
+        <span id="m-state">—</span>
+      </div>
+      <div id="m-grid" class="grid" role="img"
+           aria-label="How far away what is in front of the car is, 8 by 8 in millimetres"></div>
+      <div class="scale"><span>near</span><span class="bar" id="m-bar"></span>
+        <span id="m-far">far</span></div>
+      <div class="sub" id="m-sub">—</div>
     </div>
   </section>
 
@@ -360,7 +382,7 @@
     </div>
     <div class="live" id="live">
       <div class="head"><span>Live rows (4 a second, plus every event)</span></div>
-      <table><thead><tr><th>Time</th><th>Front</th><th>Speed</th><th>Steering</th>
+      <table><thead><tr><th>Time</th><th>Front</th><th>Back</th><th>Speed</th><th>Steering</th>
         <th>Command</th><th class="opt">Drive</th><th class="note">Event</th></tr></thead>
         <tbody id="rows"></tbody></table>
     </div>
@@ -457,9 +479,14 @@
   const OUT_OF_RANGE_MM = 8190;
 
   const signed = (n) => (n > 0 ? "+" : n < 0 ? "−" : "") + Math.abs(n);
+  function fmtBack(r) {
+    if (!known(r.back_mm)) return "—";
+    return r.back_mm >= OUT_OF_RANGE_MM ? "clear" : `${r.back_mm} mm`;
+  }
+  // The matrix's nearest cell; "clear" when a frame arrived with nothing in it.
   function fmtFront(r) {
-    if (!known(r.sensor_mm)) return "—";
-    return r.sensor_mm >= OUT_OF_RANGE_MM ? "clear" : `${r.sensor_mm} mm`;
+    if (known(r.front_nearest_mm)) return `${r.front_nearest_mm} mm`;
+    return r.front_frame ? "clear" : "—";
   }
   function fmtSteer(frac) {
     if (!known(frac)) return "—";
@@ -483,11 +510,13 @@
     if (atBottom) live.scrollTop = live.scrollHeight;
   }
   function showDataRow(r) {
-    const near = known(r.sensor_mm) && r.sensor_mm <= r.stop_mm && r.speed_level > 0;
+    const near = known(r.back_mm) && r.back_mm <= r.stop_mm && r.speed_level > 0;
+    const close = known(r.front_nearest_mm) && r.front_nearest_mm <= M_NEAR_MM;
     const ev = r.event ? r.event.replaceAll("|", " · ") + (r.note ? ` — ${r.note}` : "") : "";
     addRow([
       [r.timestamp.slice(11, 21)],
-      [fmtFront(r), near ? "near" : ""],
+      [fmtFront(r), close ? "near" : ""],
+      [fmtBack(r), near ? "near" : ""],
       [known(r.speed_ms) ? `${signed(Math.round(r.speed_ms * 100))} cm/s` : "—"],
       [fmtSteer(r.steer_frac)],
       [`${known(r.gear) ? (r.gear < 0 ? "R" : "D") + " " + Math.abs(r.speed_level)
@@ -498,7 +527,7 @@
   }
   function showMark(text) {
     addRow([[text]], "mark");
-    $("rows").lastElementChild.firstChild.colSpan = 7;
+    $("rows").lastElementChild.firstChild.colSpan = 8;
   }
 
   let sessionsTimer = null;
@@ -697,15 +726,8 @@
     gears[name].textContent = letter;
   }
 
-  // Steering: a half dial, full left to full right, straight ahead at the top.
-  const steerDeg = (frac) => 90 * Math.max(-1.1, Math.min(1.1, frac));
-  const steerTicks = [-1, -0.75, -0.5, -0.25, 0, 0.25, 0.5, 0.75, 1]
-    .map((f) => ({ deg: steerDeg(f), major: f % 0.5 === 0 }));
-  const steerDial = buildDial($("steer-dial"), -90, 90, steerTicks,
-    [{ deg: -90, text: "L" }, { deg: 0, text: "|" }, { deg: 90, text: "R" }], 124);
-
-  function renderDials(s, m, lim) {
-    const d = s && s.connected ? s.drive : {}, st = s && s.connected ? s.steer : {};
+  function renderSpeed(s, m) {
+    const d = s && s.connected ? s.drive : {};
 
     setNeedle(speedDial.actual, known(d.speed_ms) ? speedDeg(d.speed_ms) : null);
     setNeedle(speedDial.target, m ? speedDeg(m.target_speed_ms) : null);
@@ -727,22 +749,58 @@
     }
     $("drive-sub").textContent = known(d.current_a)
       ? `drive ${d.current_a.toFixed(2)} A · ${known(d.power_w) ? d.power_w.toFixed(1) : "—"} W` : "—";
+  }
 
-    const frac = st.actual_frac;
-    setNeedle(steerDial.actual, known(frac) ? steerDeg(frac) : null);
-    setNeedle(steerDial.target, m ? steerDeg(m.steer_level / lim.steer_levels) : null);
-    const pct = known(frac) ? Math.round(frac * 100) : null;
-    steerDial.readout.textContent = pct === null ? "—"
-      : Math.abs(pct) < 3 ? "straight" : `${Math.abs(pct)}% ${pct > 0 ? "R" : "L"}`;
-    $("steer-sub").textContent = known(st.pos_deg)
-      ? `motor ${st.pos_deg}° · abs ${st.abs_deg}° · ${known(st.current_a) ? st.current_a.toFixed(2) : "—"} A`
-      : "—";
+  // ---- the front 8x8 matrix sensor ----------------------------------------
+  // One cell per direction the sensor looks in, laid out as it sends them: its
+  // first row at the top, its first column on the left. Near is hot and far is
+  // cool; a cell the sensor couldn't measure is left empty. The numbers are mm
+  // to whatever that cell can see.
+  const M_SIZE = 8;
+  const M_FAR_MM = 1200;    // the far end of the colour scale, not of the sensor
+  const M_NEAR_MM = 250;    // only how close the page calls close: nothing acts on it
+  // Frames arrive already the right way up: matrix_sensor.py turns them once
+  // on the way in (FLIP_X / FLIP_Y there), so the page, telemetry.log and the
+  // session CSV all agree on which cell is which. Row 0 is the top, column 0
+  // the car's left.
+
+  const heat = (mm) => {
+    const t = Math.min(1, Math.max(0, mm / M_FAR_MM)) ** 0.75;
+    return `hsl(${Math.round(6 + 206 * t)} 68% ${Math.round(47 - 5 * t)}%)`;
+  };
+  const mCells = [...Array(M_SIZE * M_SIZE)].map(
+    () => $("m-grid").appendChild(document.createElement("div")));
+  $("m-bar").style.background = `linear-gradient(to right, ${
+    [0, .2, .4, .6, .8, 1].map((f) => heat(f * M_FAR_MM)).join(", ")})`;
+  $("m-far").textContent = `${M_FAR_MM / 10} cm or more`;
+
+  function renderMatrix(s) {
+    const mx = s ? s.matrix : null;
+    const frame = mx ? mx.frame : null;      // only sent while it's fresh
+    mCells.forEach((cell, i) => {
+      const mm = frame ? frame[(i / M_SIZE) | 0][i % M_SIZE] : null;
+      const measured = mm !== null && mm < mx.invalid_mm;
+      cell.textContent = !measured ? "" : mm < mx.min_mm ? `<${mx.min_mm}` : mm;
+      cell.className = measured ? "lit" : "";
+      cell.style.background = measured ? heat(mm) : "";
+    });
+    const ok = !!(mx && mx.ok);
+    $("m-near").textContent = !ok ? "—" : known(mx.nearest_mm) ? `${mx.nearest_mm} mm` : "clear";
+    $("m-near").classList.toggle("alert", ok && known(mx.nearest_mm) && mx.nearest_mm <= M_NEAR_MM);
+    $("m-state").textContent = !s ? "" : ok ? "sensor ok"
+      : `sensor DOWN (${mx.down_reason}) — driving forward blocked`;
+    $("m-state").className = !s ? "" : ok ? "ok" : "alert";
+    $("m-sub").textContent = !ok
+      ? (mx && mx.frames ? `${mx.frames} frames before it stopped` : "—")
+      : `${mx.fps.toFixed(1)} frames/s · ${mx.valid} of ${M_SIZE * M_SIZE} measured`
+        + (mx.close ? ` · ${mx.close} on the lens` : "");
   }
 
   const fmt = (v, unit, digits = 2) =>
     v === null || v === undefined ? "—" : `${Number(v).toFixed(digits)} ${unit}`;
 
-  // Commands that can set the car moving: refused while the sensor is down.
+  // Commands that can set the car moving: refused while the sensor watching
+  // the way the gear points is down (the server checks the same thing).
   const SPEED_CMDS = new Set(["faster", "faster_left", "faster_right"]);
 
   function render() {
@@ -765,11 +823,14 @@
     engage.disabled = !connected || !(free || controller);
     engage.textContent = controller ? "Release control" : "Take control";
     engage.classList.toggle("on", controller);
-    // Without the front sensor the car can't move (the server refuses), so
-    // only steering and STOP stay live.
-    const sensorDown = !!(s && s.sensor && s.sensor.ok === false);
+    // Each end's sensor guards its own direction, so what "faster" needs
+    // depends on the gear: the matrix in Drive, the back sensor in Reverse.
+    // Steering and STOP stay live either way.
+    const inReverse = !!(s && s.manual && s.manual.gear === "R");
+    const wayDown = inReverse ? !!(s && s.sensor && s.sensor.ok === false)
+                              : !!(s && s.matrix && s.matrix.ok === false);
     document.querySelectorAll(".pad button").forEach((b) => {
-      b.disabled = !controller || (sensorDown && SPEED_CMDS.has(b.dataset.cmd));
+      b.disabled = !controller || (wayDown && SPEED_CMDS.has(b.dataset.cmd));
     });
     // The selected gear lights up; one being changed to on the move blinks.
     const mg = s && s.manual;
@@ -779,9 +840,9 @@
       b.classList.toggle("pending", !!mg && mg.gear_pending === g);
     });
 
-    const lim = s ? s.limits : { speed_levels: 6, steer_levels: 2 };
     const m = s && s.manual;
-    renderDials(s, m, lim);
+    renderSpeed(s, m);
+    renderMatrix(s);
     const b = s ? s.battery : {}, se = s ? s.sensor : {};
     $("t-vbat").textContent = fmt(b.vbat, "V");
     $("t-temp").textContent = fmt(b.temp_c, "°C", 0);
@@ -802,7 +863,7 @@
       : b.usb ? "no (USB in, full)" : "no";
     const down = !!s && se.ok === false;
     $("t-sensor").textContent = !s ? "" : down
-      ? `sensor DOWN (${se.down_reason}) — driving blocked` : "sensor ok";
+      ? `sensor DOWN (${se.down_reason}) — reversing blocked` : "sensor ok";
     $("t-sensor").className = !s ? "" : down ? "alert" : "ok";
     // 8190+ is the VL53L0X's "nothing in range" (beyond about 2 m).
     $("t-mm").textContent = !s ? "—" : !se.present ? "no sensor"
