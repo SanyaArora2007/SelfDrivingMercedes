@@ -787,7 +787,8 @@
     const ok = !!(mx && mx.ok);
     $("m-near").textContent = !ok ? "—" : known(mx.nearest_mm) ? `${mx.nearest_mm} mm` : "clear";
     $("m-near").classList.toggle("alert", ok && known(mx.nearest_mm) && mx.nearest_mm <= M_NEAR_MM);
-    $("m-state").textContent = !s ? "" : ok ? "sensor ok" : `sensor DOWN (${mx.down_reason})`;
+    $("m-state").textContent = !s ? "" : ok ? "sensor ok"
+      : `sensor DOWN (${mx.down_reason}) — driving forward blocked`;
     $("m-state").className = !s ? "" : ok ? "ok" : "alert";
     $("m-sub").textContent = !ok
       ? (mx && mx.frames ? `${mx.frames} frames before it stopped` : "—")
@@ -798,7 +799,8 @@
   const fmt = (v, unit, digits = 2) =>
     v === null || v === undefined ? "—" : `${Number(v).toFixed(digits)} ${unit}`;
 
-  // Commands that can set the car moving: refused while the sensor is down.
+  // Commands that can set the car moving: refused while the sensor watching
+  // the way the gear points is down (the server checks the same thing).
   const SPEED_CMDS = new Set(["faster", "faster_left", "faster_right"]);
 
   function render() {
@@ -821,11 +823,14 @@
     engage.disabled = !connected || !(free || controller);
     engage.textContent = controller ? "Release control" : "Take control";
     engage.classList.toggle("on", controller);
-    // Without the back sensor the car can't move (the server refuses), so
-    // only steering and STOP stay live.
-    const sensorDown = !!(s && s.sensor && s.sensor.ok === false);
+    // Each end's sensor guards its own direction, so what "faster" needs
+    // depends on the gear: the matrix in Drive, the back sensor in Reverse.
+    // Steering and STOP stay live either way.
+    const inReverse = !!(s && s.manual && s.manual.gear === "R");
+    const wayDown = inReverse ? !!(s && s.sensor && s.sensor.ok === false)
+                              : !!(s && s.matrix && s.matrix.ok === false);
     document.querySelectorAll(".pad button").forEach((b) => {
-      b.disabled = !controller || (sensorDown && SPEED_CMDS.has(b.dataset.cmd));
+      b.disabled = !controller || (wayDown && SPEED_CMDS.has(b.dataset.cmd));
     });
     // The selected gear lights up; one being changed to on the move blinks.
     const mg = s && s.manual;
@@ -858,7 +863,7 @@
       : b.usb ? "no (USB in, full)" : "no";
     const down = !!s && se.ok === false;
     $("t-sensor").textContent = !s ? "" : down
-      ? `sensor DOWN (${se.down_reason}) — driving blocked` : "sensor ok";
+      ? `sensor DOWN (${se.down_reason}) — reversing blocked` : "sensor ok";
     $("t-sensor").className = !s ? "" : down ? "alert" : "ok";
     // 8190+ is the VL53L0X's "nothing in range" (beyond about 2 m).
     $("t-mm").textContent = !s ? "—" : !se.present ? "no sensor"

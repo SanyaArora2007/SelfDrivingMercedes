@@ -25,15 +25,21 @@ methods only change those targets; one loop sends them to the brick 20 times a
 second (a single 0x31 packet carrying drive PWM and steering degrees) and feeds
 the watchdog, so a button press never waits on Bluetooth.
 
-The loop also enforces four safety stops, all of which drop the speed to 0
-(and so brake the drive):
-    - back sensor down: missing, or no valid reading for
-      car_control.SENSOR_DOWN_S -- and while it's down the speed stays at 0,
-      forward and reverse (steering still works)
+The loop also enforces five safety stops, all of which drop the speed to 0
+(and so brake the drive). The car has a distance sensor at each end, and each
+one guards only the way it faces -- a wall ahead is no reason not to reverse
+away from it, and a wall behind is no reason not to drive off forwards:
+    - front sensor (the 8x8 matrix): the nearest cell it measures is within
+      stop_distance() while driving forward -- further away the faster the car
+      is going (reverse still works, so the car can back away)
+    - back sensor (the VL53L0X): the same while reversing (forward still works)
+    - sensor down: the sensor for the way the car is being driven is missing or
+      has gone quiet -- no frame from the matrix, or no valid reading from the
+      VL53L0X for car_control.SENSOR_DOWN_S. While it's down the speed stays at
+      0 *in that direction only*: with the matrix unplugged the car can still
+      reverse, and with the VL53L0X down it can still drive forward (steering
+      works either way)
     - dead-man: nothing heard from the controlling page for DEADMAN_S seconds
-    - back sensor: an obstacle within stop_distance() while going forward --
-      further away the faster the car is going (reverse still works, so the
-      car can back away)
     - stall: drive power on but the drive motor not turning (see
       car_control.StallDetector), e.g. pushing against something
 
@@ -46,6 +52,7 @@ import asyncio
 import time
 
 import car_control
+import matrix_sensor
 from car_control import (DRIVE_PORT, STALL_VEL, STEER_PORT, WATCHDOG_FEED,
                          feed_watchdog, motor_ext_packet, motor_packet, send,
                          steer_target)
@@ -72,10 +79,11 @@ IDLE_RELEASE_S = 60.0  # release control after this long stopped and untouched
 LOOP_HZ = 20
 RATE_LOG_S = 10.0      # log the loop and sensor rates this often while engaged
 
-# The front-sensor stop distance grows with the measured drive speed: the car
-# covers more ground between sensor readings, and coasts or brakes further,
-# when it's going faster. Linear from STOP_MM_SLOW at the slowest speed (vel
-# about 25 at PWM 84) to STOP_MM_FAST at full speed (vel about 110 at PWM 120).
+# The stop distance grows with the measured drive speed: the car covers more
+# ground between sensor readings, and coasts or brakes further, when it's going
+# faster. Linear from STOP_MM_SLOW at the slowest speed (vel about 25 at PWM 84)
+# to STOP_MM_FAST at full speed (vel about 110 at PWM 120). Both ends use it:
+# the physics is the same whichever way the car is pointed.
 STOP_MM_SLOW, STOP_MM_FAST = 200, 350
 STOP_VEL_SLOW, STOP_VEL_FAST = 25, 110
 # Brake flag for the drive port in motor packets: with it set, zero power
@@ -102,8 +110,8 @@ def expected_speed_ms(level):
 
 
 def stop_distance(vel):
-    """Front-sensor stop distance (mm) for a measured drive velocity; the
-    longest if the velocity isn't known."""
+    """Stop distance (mm) for a measured drive velocity, for whichever end is
+    watching; the longest if the velocity isn't known."""
     if vel is None:
         return STOP_MM_FAST
     frac = (abs(vel) - STOP_VEL_SLOW) / (STOP_VEL_FAST - STOP_VEL_SLOW)
@@ -113,6 +121,53 @@ def stop_distance(vel):
 def steer_frac(level):
     """Fraction of full lock (-1 left .. +1 right) for a signed steering level."""
     return level / STEER_LEVELS
+
+# ---- which sensor watches which way ----------------------------------------
+# The car has one at each end, and each guards only the way it faces: the front
+# 8x8 matrix for driving forward, the back VL53L0X for reversing. A signed
+# speed level says which way the car is being driven, so every check below
+# takes one; level 0 is going nowhere and needs neither sensor.
+
+def front_distance():
+    """The nearest thing the front matrix can see, as (mm, "rYcX"), or
+    (None, None) if there is no frame, or nothing measurable in it."""
+    frame = matrix_sensor.latest_frame()
+    if frame is None:
+        return None, None
+    mm, y, x = matrix_sensor.nearest(frame)
+    return (None, None) if mm is None else (mm, f"r{y}c{x}")
+
+
+def sensor_for(level):
+    """Which end's sensor watches the way a speed level drives: "front",
+    "back", or None for level 0."""
+    return "front" if level > 0 else "back" if level < 0 else None
+
+
+def sensor_ok_for(level):
+    """Whether the sensor watching the way a speed level drives is working.
+    Level 0 needs neither, so it is always allowed."""
+    if level > 0:
+        return matrix_sensor.latest_frame() is not None
+    if level < 0:
+        return car_control.sensor_ok()
+    return True
+
+
+def sensor_down_reason_for(level):
+    """Why sensor_ok_for(level) is False, in words."""
+    if level > 0:
+        return matrix_sensor.down_reason() or "no frame"
+    if level < 0:
+        return car_control.sensor_down_reason() or "down"
+    return None
+
+
+def blocked_message(level):
+    """Why a command that would drive this way is refused, for the page."""
+    way = "forward" if level > 0 else "backward"
+    return (f"{sensor_for(level).capitalize()} sensor down: driving {way} is "
+            f"blocked until it recovers.")
 
 
 class ManualDriver:
@@ -232,8 +287,9 @@ class ManualDriver:
 
     def set_speed(self, level):
         """Jump straight to a speed level (clamped to the range). Held at 0
-        while the back sensor is down."""
-        if not car_control.sensor_ok():
+        while the sensor watching that way is down -- a dead back sensor stops
+        the car reversing but not driving forward, and vice versa."""
+        if not sensor_ok_for(level):
             level = 0
         self.speed = max(-SPEED_LEVELS, min(SPEED_LEVELS, level))
 
@@ -319,7 +375,9 @@ class ManualDriver:
                 return
         if self.pending_gear is None and not self._resume:
             return                                  # a switch made while stopped
-        if not car_control.sensor_ok():
+        # Moving off needs the sensor for the way it is about to go.
+        moving_off = self.gear if self._resume else self.pending_gear
+        if not sensor_ok_for(moving_off):
             self._cancel_gear_change()              # never move off without it
             return
         if self._resume:
@@ -358,14 +416,24 @@ class ManualDriver:
             self._stop.set()
 
     def _safety_stops(self):
-        if self.speed != 0 and not car_control.sensor_ok():
-            self._safety_stop(f"back sensor down ({car_control.sensor_down_reason()})")
+        """Cut the drive if anything says the car shouldn't be moving the way
+        it is. The two obstacle stops are one per end of the car, each looking
+        only the way the car is actually being driven: a wall ahead is no
+        reason not to reverse away from it, and vice versa."""
+        if self.speed != 0 and not sensor_ok_for(self.speed):
+            self._safety_stop(f"{sensor_for(self.speed)} sensor down "
+                              f"({sensor_down_reason_for(self.speed)})")
         if self.speed != 0 and time.time() - self.last_heard > DEADMAN_S:
             self._safety_stop(f"no word from the page for {DEADMAN_S:.0f} s")
-        if self.speed > 0:
+        vel = car_control.drive_vel()
+        limit = stop_distance(vel)
+        if self.speed > 0:                     # driving forward: the 8x8 matrix
+            mm, cell = front_distance()
+            if mm is not None and mm <= limit:
+                self._safety_stop(f"front sensor {mm} mm at {cell} "
+                                  f"(limit {limit} mm at vel {vel})")
+        elif self.speed < 0:                   # reversing: the VL53L0X
             d = car_control.read_distance()
-            vel = car_control.drive_vel()
-            limit = stop_distance(vel)
             if d is not None and d <= limit:
                 self._safety_stop(f"back sensor {d} mm (limit {limit} mm "
                                   f"at vel {vel})")

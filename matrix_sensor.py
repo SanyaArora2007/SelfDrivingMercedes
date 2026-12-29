@@ -75,6 +75,14 @@ def frames_read():
     return current.frames_read() if current is not None else 0
 
 
+def down_reason():
+    """Why there is no usable frame, in words, or None when there is one."""
+    if current is None:
+        return "no sensor"
+    state = current.state()
+    return state["down_reason"] if not state["ok"] else None
+
+
 def nearest(frame):
     """The nearest real distance in a frame and where it is, as
     (mm, row, col), or (None, None, None) if nothing measured."""

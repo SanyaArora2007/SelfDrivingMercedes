@@ -77,15 +77,20 @@ per tick of the driver loop, for training (see recorder.py).
 
 The front 8x8 matrix sensor (matrix_sensor.py) is read in a background thread
 and its latest frame goes out with every state push, for the page's front
-matrix box. It is only shown, never driven off: nothing is refused or stopped
-because of what the matrix sees.
+matrix box.
 
-Nothing drives without the back sensor. A watchdog polls it, and when it's
-down (missing, or no valid reading for car_control.SENSOR_DOWN_S) the manual
-driver brakes to a stop and refuses speed commands, a running mission is
-cancelled, and /run is refused, until it recovers; meanwhile the watchdog sets
-the sensor up again every SENSOR_REINIT_S. Each change is logged, and is a
-SENSOR event in telemetry.log and SENSOR_DOWN / SENSOR_OK in the recording.
+The car has a distance sensor at each end, and each guards only the way it
+faces. Driving forward needs the front 8x8 matrix, reversing needs the back
+VL53L0X: when one is down the manual driver brakes to a stop if it was going
+that way and refuses speed commands that would, while the other direction and
+the steering carry on working. A watchdog for each logs the change (a SENSOR
+event in telemetry.log, FRONT_DOWN / FRONT_OK / BACK_DOWN / BACK_OK in the
+recording); the back one also sets its sensor up again every SENSOR_REINIT_S,
+while the matrix reader re-finds its USB port by itself.
+
+A mission (/run) is the exception: car_control.drive_session still reads the
+back sensor as though it were looking ahead, so /run is refused while *that*
+sensor is down and a running mission is cancelled, whatever the matrix says.
 
 Manual control is released on its own once the car has sat stopped, with no
 driving command, for manual_control.IDLE_RELEASE_S (which also ends the
@@ -140,7 +145,9 @@ STATE_PERIOD = 0.1      # seconds between state pushes on /ws/control
 MATRIX_POLL_S = 0.5     # how often the server checks the matrix sensor is alive
 SENSOR_POLL_S = 0.05    # the sensor watchdog polls the back sensor this often
 SENSOR_REINIT_S = 2.0   # and while it's down, sets it up again this often
-SENSOR_BLOCKED = "Back sensor down: driving is blocked until it recovers."
+# A mission still steers by the back sensor (car_control.drive_session), so
+# /run is refused while that one is down, whichever way the car would drive.
+SENSOR_BLOCKED = "Back sensor down: missions are blocked until it recovers."
 LOG_MAX_BYTES = 10 * 1024 * 1024   # rotate a log once it's this big
 LOG_KEEP = 3                       # rotated copies kept: .1 (newest) .. .3
 LOG_CHECK_S = 60                   # how often to check the logs' sizes
@@ -314,17 +321,17 @@ async def sensor_watchdog():
         if not ok and down_since is None:
             down_since, next_reinit, last_error = now, now + SENSOR_REINIT_S, None
             reason = car_control.sensor_down_reason()
-            print(f"  [!] back sensor down ({reason}); driving blocked")
-            telemetry.status("SENSOR", f"down ({reason}); driving blocked")
-            recorder.event("SENSOR_DOWN", reason)
+            print(f"  [!] back sensor down ({reason}); reversing blocked")
+            telemetry.status("SENSOR", f"back down ({reason}); reversing blocked")
+            recorder.event("BACK_DOWN", reason)
             if mission_active():
                 print("  [!] stopping the mission: back sensor down")
                 mission_task.cancel()
         elif ok and down_since is not None:
             took = f"back after {now - down_since:.1f} s"
-            print(f"  back sensor {took}; driving allowed")
-            telemetry.status("SENSOR", took)
-            recorder.event("SENSOR_OK", took)
+            print(f"  back sensor {took}; reversing allowed")
+            telemetry.status("SENSOR", f"back {took}")
+            recorder.event("BACK_OK", took)
             down_since = None
         if not ok and now >= next_reinit:
             next_reinit = now + SENSOR_REINIT_S
@@ -342,9 +349,11 @@ async def sensor_watchdog():
 
 
 async def matrix_watchdog():
-    """Log the front matrix sensor coming and going. Nothing drives off it, so
-    this only keeps the server log honest about whether the page's front matrix
-    box is live; the reader thread finds the port again by itself."""
+    """Watch the front matrix sensor and log it going down and coming back.
+    Driving forward needs it (manual_control.sensor_ok_for), so a change is
+    worth a telemetry event and a mark in the recording, like the back
+    sensor's. The reader thread finds the port again by itself, so unlike the
+    back sensor there is nothing to set up again from here."""
     was_ok = None
     while True:
         await asyncio.sleep(MATRIX_POLL_S)
@@ -352,9 +361,17 @@ async def matrix_watchdog():
         if m["ok"] == was_ok:
             continue
         if m["ok"]:
-            print(f"  front matrix: {m['port']} ready, {m['fps']:.0f} frames/s")
+            detail = f"{m['port']} ready, {m['fps']:.0f} frames/s"
+            print(f"  front sensor: {detail}")
+            if was_ok is not None:             # it had gone away, not start-up
+                telemetry.status("SENSOR", f"front back ({detail})")
+                recorder.event("FRONT_OK", detail)
         elif was_ok is not None:               # not the wait for the first frame
-            print(f"  [!] front matrix down ({m['down_reason']})")
+            print(f"  [!] front sensor down ({m['down_reason']}); "
+                  f"driving forward blocked")
+            telemetry.status("SENSOR", f"front down ({m['down_reason']}); "
+                                       f"driving forward blocked")
+            recorder.event("FRONT_DOWN", m["down_reason"])
         was_ok = m["ok"]
 
 
@@ -646,8 +663,9 @@ async def control_command(ws, cmd):
     driver.mark_active()                           # even a refused press counts
     before = (driver.speed, driver.steer, driver.gear)
     event, methods = PAD_COMMANDS[cmd]
-    if "faster" in methods and not car_control.sensor_ok():
-        return SENSOR_BLOCKED                      # diagonals don't half-apply
+    # "faster" drives the way the gear points, so it needs that end's sensor.
+    if "faster" in methods and not manual_control.sensor_ok_for(driver.gear):
+        return manual_control.blocked_message(driver.gear)  # diagonals don't half-apply
     for method in methods:
         getattr(driver, method)()                  # e.g. driver.faster()
     # A gear press is only an action when it switches the gear there and then

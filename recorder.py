@@ -43,7 +43,8 @@ Columns (units are in the names; a blank cell means "not known"):
     stop_mm           back-sensor stop distance at the measured speed
     event             what happened since the last row: ENGAGE, a pad button
                       (FASTER_LEFT, GEAR_R, STOP, ...), SAFETY_STOP, STALL, RECENTER,
-                      TRIM, SENSOR_DOWN, SENSOR_OK, IDLE_RELEASE (the last
+                      TRIM, FRONT_DOWN / FRONT_OK and BACK_DOWN / BACK_OK (a
+                      sensor going away and coming back), IDLE_RELEASE (the last
                       row before control was released for being idle),
                       CONTINUED (first row of a file that continues a long
                       session); several are joined with "|"

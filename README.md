@@ -26,12 +26,15 @@ line. As the car moves, the VL53L0X is read at 20Hz. When there is an obstacle w
 random direction, which allows it to avoid the obstacle. The same logic is applied when the
 drive motor stalls, indicating a collision.
 
-**The autonomous driving still runs on the VL53L0X alone, and that sensor now faces
-backwards.** Moving it to the back was a hardware change; the avoidance logic has not
-been rewired yet, so `DriveCar.py` still treats it as if it were looking ahead. For now
-the 8x8 matrix is read, shown on the web page and written to both logs, but nothing
-drives off it. Making the front matrix drive the forward avoidance, and the rear
-VL53L0X guard reversing, is the next job.
+Driving **by hand** from the web page now uses both: the car won't drive forward into
+something the matrix sees, and won't reverse into something the VL53L0X sees. Each
+sensor only guards the way it faces, so a wall in front never stops you backing away
+from it (see [Safety stops](#safety-stops)).
+
+**The autonomous mission is still the old wiring.** `DriveCar.py` and
+`car_control.drive_session` read the VL53L0X as though it were looking ahead, which it
+no longer is, so a `--duration` run still reverses and turns when the sensor at the
+*back* sees something. Rewiring the mission to drive off the matrix is the next job.
 
 ```
 Raspberry Pi Zero 2 W (on the car)
@@ -205,14 +208,16 @@ recalibration.
 
 The **VL53L0X laser distance sensor** is a small chip that measures distance by timing a reflected
 infrared laser pulse. It reads around **5 cm when something is touching it**, and its maximum distance is around **80 cm**.
-It is now mounted on the **back** of the car, where it watches what is behind for
-reversing and collision detection; for most of this project it was the front sensor,
-and the avoidance logic still reads it as though it were (see above).
+It is now mounted on the **back** of the car, where it watches what is behind. Driving
+by hand, it is what stops the car reversing into something (see
+[Safety stops](#safety-stops)).
 
-In `DriveCar.py`, while driving forward, the sensor is read every control tick.
-If it sees an obstacle within **`SENSOR_TRIGGER_MM`** (default **250 mm** ≈ 25 cm),
-the car triggers the *same* reverse-and-turn recovery as a physical hit, but
-**before** actually touching the obstacle.
+A mission is the exception. In `DriveCar.py` the sensor is read every control tick
+while driving *forward*, and if it sees an obstacle within **`SENSOR_TRIGGER_MM`**
+(default **250 mm** ≈ 25 cm) the car triggers the *same* reverse-and-turn recovery as a
+physical hit, but **before** actually touching the obstacle. That logic was written
+when this was the front sensor and hasn't been rewired, so during a mission it now
+reacts to what is *behind* the car.
 
 `sensor-test.py` is a standalone script that prints the live distance, which was useful
 to test if the sensor was working correctly (all the hardware was correctly in place).
@@ -261,6 +266,39 @@ lights up and looks perfectly alive while being completely invisible to the Pi. 
 charge-only cable does the same thing. The giveaway is **silence** in `dmesg`: a cable or
 power fault normally logs a *failed* enumeration, so nothing at all means the data lines
 aren't reaching the SoC.
+
+---
+
+## Safety stops
+
+While driving by hand, a loop 20 times a second checks whether the car should be
+moving the way it is, and drops the throttle to 0 (which also brakes the drive) if it
+shouldn't. There is **one obstacle stop per end of the car**, and each looks only the
+way the car is actually being driven -- a wall ahead is no reason not to reverse away
+from it:
+
+| Stop | Watches | Fires when |
+|---|---|---|
+| **Front** | the 8x8 matrix | driving forward and the nearest measured cell is inside the stop distance |
+| **Back** | the VL53L0X | reversing and it reads inside the stop distance |
+| **Sensor down** | both | the sensor for the way the car is being driven is missing or has gone quiet -- *that direction only*, so with the matrix unplugged the car can still reverse |
+| **Dead-man** | the page | nothing heard from the controlling page for a second |
+| **Stall** | the drive motor | power on but the motor not turning, i.e. the car is already pushing against something |
+
+The stop distance isn't fixed: it grows with how fast the car is actually going, from
+**200 mm** at a crawl to **350 mm** at full speed, because a faster car covers more
+ground between readings and coasts further after the brake. Both ends use the same
+figure -- the physics doesn't care which way the car is pointed.
+
+The front stop uses the **nearest** of the 64 cells, wherever it is in the grid, and
+the log says which cell it was (`front sensor 120 mm at r4c3`). That works because the
+sensor is aimed so the floor stays out of its view: sampling 45 frames of an empty room
+gave no reading under 400 mm at all, so a single close cell is real. If it is ever
+re-aimed low enough to see the floor, this is the thing that would need a
+region-of-interest.
+
+Steering is never blocked by any of this, and none of it applies to a mission, which
+still runs the old single-sensor logic.
 
 ---
 
